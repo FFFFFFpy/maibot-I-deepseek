@@ -342,6 +342,7 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         except Exception:  # noqa: BLE001 - 本地脱离 Runner 构造时基类会拒绝
             pass
         self._config_fallback = CompanionGapConfig()
+        self._lifecycle_lock = asyncio.Lock()
         self._store: GapStore | None = None
         self._tracker: SessionTracker | None = None
         self._probe: AvoidanceProbe | None = None
@@ -412,73 +413,105 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
                 pass
         return self._config_fallback
 
+    def _plugin_enabled(self) -> bool:
+        try:
+            return bool(getattr(self.config.plugin, "enabled", True))
+        except Exception:  # noqa: BLE001
+            return False
+
     # ── 生命周期 ──
 
     async def on_load(self) -> None:
+        async with self._lifecycle_lock:
+            await self._on_load_locked()
+
+    async def _on_load_locked(self) -> None:
         cfg = self.config
         _set_log_level(cfg.debug.log_level)
+        if not bool(getattr(cfg.plugin, "enabled", True)):
+            self._info("plugin.enabled=false，跳过数据库、LLM 与后台任务初始化")
+            return
         data_dir = self._data_dir()
         db_path = os.path.join(data_dir, DB_FILENAME)
 
         store = GapStore(db_path)
         store.open()
         self._store = store
-
-        self._probe = AvoidanceProbe(self.ctx)
-        profile = await self._probe.probe()
-        self._info(f"启动：数据目录={data_dir}；宿主避让状态={profile.describe()}")
-
-        mood = MoodEngine(lambda: self.config)
-        mood.load(store)
-        self._mood = mood
-        if mood.enabled:
-            self._info(f"情绪引擎已加载：{mood.describe()}")
-
-        self._gate = EnergyGate(self.ctx, logger=self.ctx.logger)
-
-        self._tracker = SessionTracker(
-            ctx=self.ctx,
-            store=store,
-            config_getter=lambda: self.config,
-            probe=self._probe,
-            logger=self.ctx.logger,
-            log_extract_raw=cfg.debug.log_extract_raw,
-            mood=mood,
-            gate=self._gate,
-            # 洞判据要用在线区间：补抓回来的那批消息里，落在她离线时段的那几条
-            # 才算「没看见」。走回调读同一份内存缓存，不另查库——两边必须一致，
-            # 否则同一段时间会一边说「她那会儿不在」一边说「她一直在等」。
-            online_windows_getter=lambda: list(self._online_windows),
-        )
-        await self._tracker.start()
-
-        # 喜好从人设起步：只在库里一条口味都没有、而且从没尝试过的时候跑一次。
-        # 放在后台等它自己跑完不行——on_load 是 async 的，直接 await 更简单，
-        # 而且这里只调一次 LLM（几百毫秒），不值得为它引入一个任务。
         try:
-            await self._seed_prefs_from_persona(store, cfg)
-        except Exception as exc:  # noqa: BLE001 - 起步失败不影响主流程
-            self._warn(f"从人设提炼喜好失败（已跳过）: {exc!r}")
 
-        if not cfg.plugin.enabled:
-            self._info("配置里 plugin.enabled=false，采集与注入都不会生效")
+            self._probe = AvoidanceProbe(self.ctx)
+            profile = await self._probe.probe()
+            self._info(f"启动：数据目录={data_dir}；宿主避让状态={profile.describe()}")
 
-        # 在线时段缓存：注入路径绝对不能查库（只有 2500ms 预算），所以由
-        # 后台任务每 10 分钟刷一次，注入时只读内存。启动时先同步跑一遍，
-        # 否则第一次注入时缓存是空的，缺席判据会悄悄退回旧算法。
-        try:
-            await self._refresh_online_windows()
-        except Exception as exc:  # noqa: BLE001 - 拿不到就退回旧算法
-            self._warn(f"启动时读取在线时段失败（缺席判据退回旧算法）: {exc!r}")
-        self._online_stop.clear()
-        self._online_task = asyncio.create_task(self._online_loop(), name="companion_gap_online")
+            mood = MoodEngine(lambda: self.config)
+            mood.load(store)
+            self._mood = mood
+            if mood.enabled:
+                self._info(f"情绪引擎已加载：{mood.describe()}")
 
-        # 主动（好奇心）后台循环。默认关，但任务照建——开关在循环里判，
-        # 这样在 WebUI 里打开开关不需要重启插件。
-        self._spark_stop.clear()
-        self._spark_task = asyncio.create_task(self._spark_loop(), name="companion_gap_spark")
+            self._gate = EnergyGate(self.ctx, logger=self.ctx.logger)
+
+            self._tracker = SessionTracker(
+                ctx=self.ctx,
+                store=store,
+                config_getter=lambda: self.config,
+                probe=self._probe,
+                logger=self.ctx.logger,
+                log_extract_raw=cfg.debug.log_extract_raw,
+                mood=mood,
+                gate=self._gate,
+                # 洞判据要用在线区间：补抓回来的那批消息里，落在她离线时段的那几条
+                # 才算「没看见」。走回调读同一份内存缓存，不另查库——两边必须一致，
+                # 否则同一段时间会一边说「她那会儿不在」一边说「她一直在等」。
+                online_windows_getter=lambda: list(self._online_windows),
+            )
+            await self._tracker.start()
+
+            # 喜好从人设起步：只在库里一条口味都没有、而且从没尝试过的时候跑一次。
+            # 放在后台等它自己跑完不行——on_load 是 async 的，直接 await 更简单，
+            # 而且这里只调一次 LLM（几百毫秒），不值得为它引入一个任务。
+            try:
+                await self._seed_prefs_from_persona(store, cfg)
+            except Exception as exc:  # noqa: BLE001 - 起步失败不影响主流程
+                self._warn(f"从人设提炼喜好失败（已跳过）: {exc!r}")
+
+            # 在线时段缓存：注入路径绝对不能查库（只有 2500ms 预算），所以由
+            # 后台任务每 10 分钟刷一次，注入时只读内存。启动时先同步跑一遍，
+            # 否则第一次注入时缓存是空的，缺席判据会悄悄退回旧算法。
+            try:
+                await self._refresh_online_windows()
+            except Exception as exc:  # noqa: BLE001 - 拿不到就退回旧算法
+                self._warn(f"启动时读取在线时段失败（缺席判据退回旧算法）: {exc!r}")
+            self._online_stop.clear()
+            self._online_task = asyncio.create_task(self._online_loop(), name="companion_gap_online")
+
+            # 主动（好奇心）后台循环。默认关，但任务照建——开关在循环里判，
+            # 这样在 WebUI 里打开开关不需要重启插件。
+            self._spark_stop.clear()
+            self._spark_task = asyncio.create_task(self._spark_loop(), name="companion_gap_spark")
+
+        except BaseException:
+            # Initialization is a resource-acquisition sequence. If any later
+            # probe, LLM seed, tracker start or background-task setup fails,
+            # unwind everything already acquired before propagating the error.
+            try:
+                await self._on_unload_locked()
+            except BaseException as cleanup_exc:  # noqa: BLE001
+                self._warn(f"初始化失败后的卸载清理也失败: {cleanup_exc!r}")
+            finally:
+                if self._store is store:
+                    self._store = None
+                try:
+                    store.close()
+                except Exception as close_exc:  # noqa: BLE001
+                    self._warn(f"初始化失败后关闭数据库失败: {close_exc!r}")
+            raise
 
     async def on_unload(self) -> None:
+        async with self._lifecycle_lock:
+            await self._on_unload_locked()
+
+    async def _on_unload_locked(self) -> None:
         spark_task = self._spark_task
         self._spark_task = None
         self._spark_stop.set()
@@ -520,17 +553,34 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
                 self._warn(f"卸载时保存情绪失败: {exc!r}")
         self._mood = None
         self._store = None
+        self._dissent_until.clear()
+        self._dissent_rounds.clear()
         if store is not None:
             store.close()
         self._info("已卸载")
 
     async def on_config_update(self, scope: str, config_data: dict, version: str) -> None:
-        """配置热更新：让避让探测与后台任务立刻看到新值。"""
+        """配置热更新：同步总开关与运行组件生命周期。"""
 
+        async with self._lifecycle_lock:
+            await self._on_config_update_locked(scope, config_data, version)
+
+    async def _on_config_update_locked(
+        self, scope: str, config_data: dict, version: str
+    ) -> None:
         _ = (config_data, version)
         self._info(f"配置已更新 (scope={scope}, version={CONFIG_VERSION})")
         cfg = self.config
         _set_log_level(cfg.debug.log_level)
+
+        enabled = bool(getattr(cfg.plugin, "enabled", True))
+        if not enabled and self._store is not None:
+            await self._on_unload_locked()
+            return
+        if enabled and self._store is None:
+            await self._on_load_locked()
+            return
+
         tracker = self._tracker
         if tracker is not None:
             tracker._log_extract_raw = bool(cfg.debug.log_extract_raw)
@@ -636,6 +686,8 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         在预处理阶段填好，直接拿来判断语气即可。
         """
 
+        if not self._plugin_enabled() or self._store is None:
+            return {"action": "continue"}
         try:
             tracker = self._tracker
             message = kwargs.get("message")
@@ -671,25 +723,33 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         """
 
         result: dict[str, Any] = {"action": "continue"}
-        try:
-            mood = self._mood
-            if mood is not None:
-                text = str(kwargs.get("response") or "")
-                if text:
-                    mood.on_reply(text)
-        except Exception as exc:  # noqa: BLE001
-            self._warn(f"observe_reply 更新情绪失败: {exc!r}")
-
+        # The host may still dispatch a hook that was already queued while a
+        # config update disabled/unloaded this plugin. Never touch mood or
+        # dissent state after the plugin has been disabled or torn down.
+        if not self._plugin_enabled() or self._store is None:
+            return result
         try:
             request = self._dissent_retry_request(kwargs)
         except Exception as exc:  # noqa: BLE001 - 兜底失败就放行，不能拖累发送
             self._warn(f"冷场兜底判定失败（按已冷处理）: {exc!r}")
             request = None
+
         if request is not None:
-            # modified_kwargs 是整体替换语义，必须回传完整副本。
+            # This response is a discarded draft. Do not let it change persistent
+            # mood/energy state before the host generates the replacement.
             out_kwargs = dict(kwargs)
             out_kwargs.update(request)
             result["modified_kwargs"] = out_kwargs
+            return result
+
+        # Only the accepted final response contributes to mood and energy.
+        try:
+            mood = self._mood
+            text = str(kwargs.get("response") or "")
+            if mood is not None and text:
+                mood.on_reply(text)
+        except Exception as exc:  # noqa: BLE001
+            self._warn(f"observe_reply 更新情绪失败: {exc!r}")
         return result
 
     def _dissent_retry_request(self, kwargs: dict[str, Any]) -> dict[str, Any] | None:
@@ -700,6 +760,8 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         重说一遍。
         """
 
+        if not self._plugin_enabled():
+            return None
         cfg = self.config
         thought_cfg = getattr(cfg, "thought", None)
         if thought_cfg is None or not bool(getattr(thought_cfg, "enabled", True)):
@@ -707,7 +769,7 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         if not bool(getattr(thought_cfg, "retry_enabled", True)):
             return None
 
-        session_id = str(kwargs.get("session_id") or "").strip()
+        session_id = self._normalize_session_id(kwargs.get("session_id"))
         if not self._dissent_consumed_gate(session_id):
             return None
 
@@ -752,7 +814,7 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         ``_dissent_retry_request`` 把它清掉，所以下一轮不会继承。
         """
 
-        return str(session_id or "").strip() in self._dissent_rounds
+        return self._normalize_session_id(session_id) in self._dissent_rounds
 
     # ── 组件：注入情境 ──
 
@@ -783,6 +845,8 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         """
 
         out = dict(kwargs)
+        if not self._plugin_enabled() or self._store is None:
+            return {"action": "continue", "modified_kwargs": out}
         try:
             out = self._inject_planner_boundary(out, **kwargs)
         except Exception as exc:  # noqa: BLE001 - planner 注入失败绝不能拖累决策
@@ -957,7 +1021,7 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         """
 
         current = time.time() if now is None else float(now)
-        key = str(session_id or "").strip()
+        key = self._normalize_session_id(session_id)
         until = self._dissent_until.get(key, 0.0)
         if until <= 0.0:
             return False
@@ -972,10 +1036,14 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         self._dissent_rounds.setdefault(key, 0)
         return True
 
+    @staticmethod
+    def _normalize_session_id(session_id: Any) -> str:
+        return str(session_id or "").strip()
+
     def _dissent_end_round(self, session_id: str) -> None:
         """这一轮不顺着结束（说出来了，或者到了重试上限就用这句）。"""
 
-        key = str(session_id or "").strip()
+        key = self._normalize_session_id(session_id)
         self._dissent_rounds.pop(key, None)
         self._dissent_until.pop(key, None)
 
@@ -1014,11 +1082,13 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         self._dissent_day_count += 1
         # 3 分钟：一轮 planner→replyer 正常几秒到几十秒。给太短会漏，
         # 给太长会把「这一轮」的话带到下一轮去。
-        self._dissent_until[session_id] = now + _DISSENT_WINDOW_SECONDS
-        # 顺手清掉过期的，别让这个字典无限长（群多了会积）。
-        stale = [key for key, until in self._dissent_until.items() if until < now]
-        for key in stale:
-            self._dissent_until.pop(key, None)
+        key = self._normalize_session_id(session_id)
+        self._dissent_until[key] = now + _DISSENT_WINDOW_SECONDS
+        # Expire both halves of the per-round state together.
+        stale = [item_key for item_key, until in self._dissent_until.items() if until < now]
+        for item_key in stale:
+            self._dissent_until.pop(item_key, None)
+            self._dissent_rounds.pop(item_key, None)
 
     def _append_system_note(self, out: dict[str, Any], note: str, *, tag: str = "thought") -> None:
         """往 planner 的 items 里追加一段系统消息。
@@ -1287,6 +1357,8 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         """
 
         out = dict(kwargs)
+        if not self._plugin_enabled() or self._store is None:
+            return {"action": "continue", "modified_kwargs": out}
         started = time.perf_counter()
         try:
             cfg = self.config
@@ -2953,6 +3025,11 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
                     return f"{user_id} 的六维本来就在跟着聊天变化，不需要恢复。"
                 row = dict(existing)
                 row["axes_source"] = "auto"
+                # Releasing the manual lock adopts the currently displayed
+                # relationship as the new natural baseline.
+                current_axes = axes_of(row)
+                row["social_base_trust"] = current_axes["trust"]
+                row["social_base_closeness"] = current_axes["closeness"]
                 store.upsert_person(row)
                 return (
                     f"已让 {user_id} 的六维重新跟随聊天变化"

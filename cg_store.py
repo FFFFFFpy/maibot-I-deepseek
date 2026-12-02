@@ -17,7 +17,9 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
+from functools import wraps
 from typing import Any, Iterable
 
 SCHEMA_VERSION = "companion-gap-v1"
@@ -220,6 +222,8 @@ _DDL = (
         emotional_impact REAL NOT NULL DEFAULT 0,
         tags             TEXT NOT NULL DEFAULT '[]',
         axes_source      TEXT NOT NULL DEFAULT 'auto',
+        social_base_trust REAL,
+        social_base_closeness REAL,
         first_seen_ts    REAL NOT NULL DEFAULT 0,
         last_seen_ts     REAL NOT NULL DEFAULT 0,
         updated_at       REAL NOT NULL DEFAULT 0
@@ -550,6 +554,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # updated_at 是「最近一次互动」，衰减要按它算 idle，但衰减本身不该
         # 把「最近互动」往后推，否则这个人会一直排在列表最前面。
         ("gap_person", "axes_decayed_at", "REAL NOT NULL DEFAULT 0"),
+        # Persist the person's own relationship values separately from derived
+        # third-party social influence. NULL marks a legacy row not initialized yet.
+        ("gap_person", "social_base_trust", "REAL"),
+        ("gap_person", "social_base_closeness", "REAL"),
         # 记忆生命周期（第 32 轮）：置顶、可信度、最近被想起、遗忘时间。
         # 老库补列后默认值就是「没置顶、完全可信、从没被想起、没被遗忘」，
         # 语义上正好是老数据该有的样子，不需要额外回填。
@@ -634,6 +642,10 @@ class GapStore:
     def __init__(self, db_path: str | os.PathLike[str]) -> None:
         self.db_path = str(db_path)
         self._conn: sqlite3.Connection | None = None
+        # All methods sharing this connection are serialized, including the
+        # complete execute/fetch/commit sequence and close().
+        self._lock = threading.RLock()
+        self._tx_depth = 0
 
     # ── 生命周期 ──
 
@@ -647,21 +659,33 @@ class GapStore:
             os.makedirs(parent, exist_ok=True)
         # check_same_thread=False：Runner 里同一个循环线程复用连接，
         # 但关闭阶段可能在别的线程触发，这里放宽线程检查以避免误报。
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA foreign_keys=OFF")
-        for statement in _DDL:
-            conn.execute(statement)
-        _migrate(conn)
-        conn.execute(
-            "INSERT INTO gap_meta (key, value) VALUES ('schema_version', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (SCHEMA_VERSION,),
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=5.0,
+            check_same_thread=False,
         )
-        conn.commit()
-        self._conn = conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=OFF")
+            for statement in _DDL:
+                conn.execute(statement)
+            _migrate(conn)
+            conn.execute(
+                "INSERT INTO gap_meta (key, value) VALUES ('schema_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (SCHEMA_VERSION,),
+            )
+            conn.commit()
+            self._conn = conn
+        except BaseException:
+            try:
+                conn.rollback()
+            finally:
+                conn.close()
+            raise
 
     def close(self) -> None:
         """关闭连接。"""
@@ -675,6 +699,12 @@ class GapStore:
                 self._conn.close()
             finally:
                 self._conn = None
+
+    def _commit(self) -> None:
+        """Defer commits until the outermost public store operation succeeds."""
+
+        if self._tx_depth == 0:
+            self.conn.commit()
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -692,13 +722,13 @@ class GapStore:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (str(key), str(value)),
         )
-        self.conn.commit()
+        self._commit()
 
     def delete_meta(self, key: str) -> None:
         """删除一条键值元数据；不存在时静默返回。"""
 
         self.conn.execute("DELETE FROM gap_meta WHERE key = ?", (str(key),))
-        self.conn.commit()
+        self._commit()
 
     def get_meta(self, key: str) -> str | None:
         """读一条键值元数据；不存在时返回 ``None``。
@@ -774,7 +804,7 @@ class GapStore:
             f"UPDATE gap_state SET {', '.join(assignments)} WHERE session_id = ?",
             values,
         )
-        self.conn.commit()
+        self._commit()
 
     def list_states(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
@@ -1000,7 +1030,7 @@ class GapStore:
                     best_row["id"],
                 ),
             )
-            self.conn.commit()
+            self._commit()
             return int(best_row["id"]), False
 
         cursor = self.conn.execute(
@@ -1021,7 +1051,7 @@ class GapStore:
                 truth,
             ),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.lastrowid), True
 
     def resolve_items(self, item_ids: Iterable[int], *, now: float | None = None) -> int:
@@ -1037,7 +1067,7 @@ class GapStore:
             f"WHERE id IN ({placeholders}) AND status = 'active'",
             [current, *ids],
         )
-        self.conn.commit()
+        self._commit()
         return cursor.rowcount
 
     def expire_stale(self, *, now: float | None = None) -> int:
@@ -1053,7 +1083,7 @@ class GapStore:
             "AND expires_at > 0 AND expires_at <= ?",
             (current, current),
         )
-        self.conn.commit()
+        self._commit()
         return cursor.rowcount
 
     def trim_session(self, session_id: str, max_items: int, *, now: float | None = None) -> int:
@@ -1079,12 +1109,12 @@ class GapStore:
             f"UPDATE gap_items SET status = 'expired', updated_at = ? WHERE id IN ({placeholders})",
             [current, *ids],
         )
-        self.conn.commit()
+        self._commit()
         return cursor.rowcount
 
     def delete_session_items(self, session_id: str) -> int:
         cursor = self.conn.execute("DELETE FROM gap_items WHERE session_id = ?", (session_id,))
-        self.conn.commit()
+        self._commit()
         return cursor.rowcount
 
     # ── 记忆生命周期：衰减 / 遗忘 / 想起 / 置顶 ──
@@ -1220,7 +1250,7 @@ class GapStore:
                 [current, current, current, *forgotten_ids],
             )
         if decayed or forgotten_ids:
-            self.conn.commit()
+            self._commit()
         return decayed, len(forgotten_ids)
 
     def recall_item(self, item_id: int, *, now: float | None = None, boost: float = 0.15) -> bool:
@@ -1244,7 +1274,7 @@ class GapStore:
             "WHERE id = ?",
             (status, salience, current, current, current, int(item_id)),
         )
-        self.conn.commit()
+        self._commit()
         return cursor.rowcount > 0
 
     def set_pinned(self, item_id: int, pinned: bool, *, now: float | None = None) -> bool:
@@ -1261,7 +1291,7 @@ class GapStore:
         cursor = self.conn.execute(
             f"UPDATE gap_items SET {fields} WHERE id = ?", [*params, int(item_id)]
         )
-        self.conn.commit()
+        self._commit()
         return cursor.rowcount > 0
 
     def list_forgotten(
@@ -1443,7 +1473,7 @@ class GapStore:
         cursor = self.conn.execute(
             f"UPDATE gap_items SET {', '.join(fields)} WHERE id = ?", params
         )
-        self.conn.commit()
+        self._commit()
         if cursor.rowcount <= 0:
             return None
         return self.get_item(item_id)
@@ -1497,14 +1527,14 @@ class GapStore:
                 truth,
             ),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.lastrowid)
 
     def delete_item(self, item_id: int) -> bool:
         """删除单条，返回是否真的删掉了。"""
 
         cursor = self.conn.execute("DELETE FROM gap_items WHERE id = ?", (int(item_id),))
-        self.conn.commit()
+        self._commit()
         return cursor.rowcount > 0
 
     def session_overview(self) -> list[dict[str, Any]]:
@@ -1571,7 +1601,7 @@ class GapStore:
                 str(error or "")[:2000],
             ),
         )
-        self.conn.commit()
+        self._commit()
 
     def record_injection(
         self,
@@ -1589,7 +1619,7 @@ class GapStore:
             "VALUES (?, ?, ?, ?, ?, ?)",
             (session_id, current, int(chars), int(item_count), str(categories or ""), float(elapsed_ms)),
         )
-        self.conn.commit()
+        self._commit()
 
     def mark_injected(
         self,
@@ -1639,7 +1669,7 @@ class GapStore:
             f"WHERE id IN ({placeholders})",
             (current, factor, *ids),
         )
-        self.conn.commit()
+        self._commit()
         return len(ids)
 
     def reset_inject_streaks(
@@ -1663,7 +1693,7 @@ class GapStore:
             (cutoff,),
         )
         if cursor.rowcount:
-            self.conn.commit()
+            self._commit()
             return int(cursor.rowcount)
         return 0
 
@@ -1779,7 +1809,7 @@ class GapStore:
                 *values,
             ),
         )
-        self.conn.commit()
+        self._commit()
 
     def record_mood(
         self,
@@ -1826,7 +1856,7 @@ class GapStore:
                 *values,
             ),
         )
-        self.conn.commit()
+        self._commit()
 
     def mood_history(self, *, limit: int = 100) -> list[dict[str, Any]]:
         """按时间倒序返回情绪历史。"""
@@ -1846,7 +1876,7 @@ class GapStore:
             "(SELECT id FROM gap_mood_log ORDER BY id DESC LIMIT ?)",
             (keep,),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount or 0)
 
     # ── 人物认知 ──
@@ -1923,8 +1953,9 @@ class GapStore:
             "INSERT INTO gap_person ("
             "person_key, platform, user_id, display_name, relation_role, "
             "role_confidence, role_source, affection, emotional_impact, tags, "
-            "axes, axes_source, first_seen_ts, last_seen_ts, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "axes, axes_source, social_base_trust, social_base_closeness, "
+            "first_seen_ts, last_seen_ts, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(person_key) DO UPDATE SET "
             "platform = excluded.platform, "
             "user_id = excluded.user_id, "
@@ -1937,6 +1968,8 @@ class GapStore:
             "tags = excluded.tags, "
             "axes = excluded.axes, "
             "axes_source = excluded.axes_source, "
+            "social_base_trust = excluded.social_base_trust, "
+            "social_base_closeness = excluded.social_base_closeness, "
             "last_seen_ts = excluded.last_seen_ts, "
             "updated_at = excluded.updated_at",
             (
@@ -1952,12 +1985,55 @@ class GapStore:
                 tags_text,
                 axes_text,
                 axes_source,
+                (
+                    float(axes.get("trust", 0.35))
+                    if axes_source == "manual" or person.get("social_base_trust") is None
+                    else float(person["social_base_trust"])
+                ) if isinstance(axes, dict) else 0.35,
+                (
+                    float(axes.get("closeness", 0.35))
+                    if axes_source == "manual" or person.get("social_base_closeness") is None
+                    else float(person["social_base_closeness"])
+                ) if isinstance(axes, dict) else 0.35,
                 first_seen,
                 float(person.get("last_seen_ts") or stamp),
                 stamp,
             ),
         )
-        self.conn.commit()
+        self._commit()
+
+    def set_person_social_axes(
+        self,
+        person_key: str,
+        *,
+        base_trust: float,
+        base_closeness: float,
+        axes: dict[str, Any],
+        affection: float,
+    ) -> bool:
+        """Persist derived social axes separately from the person's own baseline."""
+
+        key = str(person_key or "").strip()
+        if not key:
+            return False
+        axes_text = json.dumps(
+            {str(k): float(v) for k, v in axes.items()},
+            ensure_ascii=False,
+        )
+        cursor = self.conn.execute(
+            "UPDATE gap_person SET axes = ?, affection = ?, "
+            "social_base_trust = ?, social_base_closeness = ? "
+            "WHERE person_key = ?",
+            (
+                axes_text,
+                float(affection),
+                max(0.0, min(1.0, float(base_trust))),
+                max(0.0, min(1.0, float(base_closeness))),
+                key,
+            ),
+        )
+        self._commit()
+        return bool(cursor.rowcount)
 
     def list_people(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """按「最近见过 + 好感度」排序返回人物列表。"""
@@ -1979,7 +2055,7 @@ class GapStore:
             (key, key),
         )
         cursor = self.conn.execute("DELETE FROM gap_person WHERE person_key = ?", (key,))
-        self.conn.commit()
+        self._commit()
         return bool(cursor.rowcount)
 
     def decay_person_axes(self, *, half_life_days: float, now: float | None = None) -> int:
@@ -2006,8 +2082,8 @@ class GapStore:
             return 0
         stamp = float(now if now is not None else time.time())
         rows = self.conn.execute(
-            "SELECT person_key, axes, axes_source, affection, axes_decayed_at, updated_at "
-            "FROM gap_person"
+            "SELECT person_key, axes, axes_source, affection, axes_decayed_at, updated_at, "
+            "social_base_trust, social_base_closeness FROM gap_person"
         ).fetchall()
         changed = 0
         for row in rows:
@@ -2030,27 +2106,37 @@ class GapStore:
             if idle_days < 1.0:
                 continue
             before = axes_of(self._person_row(row) or {})
+            base_before = dict(before)
+            if row["social_base_trust"] is not None:
+                base_before["trust"] = float(row["social_base_trust"])
+            if row["social_base_closeness"] is not None:
+                base_before["closeness"] = float(row["social_base_closeness"])
             after = decay_axes(before, idle_days=idle_days)
+            base_after = decay_axes(base_before, idle_days=idle_days)
             if all(abs(after[k] - before[k]) < 1e-4 for k in before):
                 # 没实际变化也要推进基准，否则 idle 会越攒越大，下次一次性砸下来。
                 self.conn.execute(
-                    "UPDATE gap_person SET axes_decayed_at = ? WHERE person_key = ?",
-                    (stamp, key),
+                    "UPDATE gap_person SET axes_decayed_at = ?, "
+                    "social_base_trust = ?, social_base_closeness = ? "
+                    "WHERE person_key = ?",
+                    (stamp, base_after["trust"], base_after["closeness"], key),
                 )
                 continue
             self.conn.execute(
-                "UPDATE gap_person SET axes = ?, affection = ?, axes_decayed_at = ? "
-                "WHERE person_key = ?",
+                "UPDATE gap_person SET axes = ?, affection = ?, axes_decayed_at = ?, "
+                "social_base_trust = ?, social_base_closeness = ? WHERE person_key = ?",
                 (
                     json.dumps(after, ensure_ascii=False),
                     affection_from_axes(after),
                     stamp,
+                    base_after["trust"],
+                    base_after["closeness"],
                     key,
                 ),
             )
             changed += 1
         if changed:
-            self.conn.commit()
+            self._commit()
         return changed
 
     # ── 关系网络（第三方影响）────────────────────────────────────────
@@ -2113,7 +2199,7 @@ class GapStore:
                 "seen_count = ?, updated_at = ? WHERE link_key = ?",
                 (merged, str(evidence or "")[:80], count, stamp, key),
             )
-        self.conn.commit()
+        self._commit()
 
     def list_person_links(self, target_key: str) -> list[dict[str, Any]]:
         """取「别人对某个人的态度」，按说话人与目标的熟悉度无关、按时间新到旧。"""
@@ -2145,7 +2231,7 @@ class GapStore:
             "DELETE FROM gap_person_links WHERE source_key = ? OR target_key = ?",
             (key, key),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount or 0)
 
     # ── 喜好与厌恶 ──────────────────────────────────────────────────
@@ -2196,7 +2282,7 @@ class GapStore:
                 current,
             ),
         )
-        self.conn.commit()
+        self._commit()
 
     def list_prefs(self, *, limit: int = 50, kind: str = "") -> list[dict[str, Any]]:
         """按强度降序返回喜好；``kind`` 非空时只返回那一种取向。"""
@@ -2215,7 +2301,7 @@ class GapStore:
         cursor = self.conn.execute(
             "DELETE FROM gap_prefs WHERE pref_key = ?", (str(pref_key or "").strip(),)
         )
-        self.conn.commit()
+        self._commit()
         return bool(cursor.rowcount)
 
     def trim_prefs(self, *, keep: int = 20) -> int:
@@ -2235,7 +2321,7 @@ class GapStore:
             "ORDER BY strength ASC, updated_at ASC LIMIT ?)",
             (excess,),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     # ── 未读历史（L1 洞计数 / L2 原文回看）──
@@ -2304,7 +2390,7 @@ class GapStore:
                     "UPDATE gap_unread SET count = ?, noticed_at = ? WHERE id = ?",
                     (merged, current, int(row["id"])),
                 )
-                self.conn.commit()
+                self._commit()
                 return int(row["id"])
 
         cursor = self.conn.execute(
@@ -2313,7 +2399,7 @@ class GapStore:
             "VALUES (?, ?, ?, ?, 'new', ?, 0, ?)",
             (sid, start, end, total, current, current),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.lastrowid or 0)
 
     def list_unread(
@@ -2354,7 +2440,7 @@ class GapStore:
             f"WHERE id IN ({placeholders})",
             [current, *keys],
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def prune_unread(self, session_id: str, *, keep: int = 40) -> int:
@@ -2375,7 +2461,7 @@ class GapStore:
             "ORDER BY end_ts ASC LIMIT ?)",
             (sid, excess),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def unread_stats(self, session_id: str) -> dict[str, int]:
@@ -2448,7 +2534,7 @@ class GapStore:
             "VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
             payload,
         )
-        self.conn.commit()
+        self._commit()
         return int(self.conn.total_changes - before)
 
     def search_history(
@@ -2490,7 +2576,7 @@ class GapStore:
             f"UPDATE gap_history SET looked_at = ? WHERE id IN ({placeholders})",
             [current, *keys],
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def trim_history(self, session_id: str, *, keep: int = 1200) -> int:
@@ -2514,7 +2600,7 @@ class GapStore:
             "SELECT id FROM gap_history WHERE session_id = ? ORDER BY ts ASC LIMIT ?)",
             (sid, excess),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def history_stats(self, session_id: str) -> dict[str, int]:
@@ -2592,7 +2678,7 @@ class GapStore:
                     "UPDATE gap_thoughts SET salience = ?, updated_at = ? WHERE id = ?",
                     (min(1.0, max(score, row["salience"])), current, row["id"]),
                 )
-                self.conn.commit()
+                self._commit()
                 return int(row["id"])
 
         cursor = self.conn.execute(
@@ -2613,7 +2699,7 @@ class GapStore:
                 current,
             ),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.lastrowid or 0)
 
     def list_thoughts(
@@ -2656,7 +2742,7 @@ class GapStore:
             "last_awaken_ts = ?, updated_at = ? WHERE id = ?",
             (current, current, int(thought_id)),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def voice_thought(self, thought_id: int, *, now: float | None = None) -> int:
@@ -2672,7 +2758,7 @@ class GapStore:
             "updated_at = ? WHERE id = ? AND status = 'active'",
             (current, current, int(thought_id)),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def expire_thoughts(self, *, now: float | None = None) -> int:
@@ -2682,7 +2768,7 @@ class GapStore:
             "WHERE status = 'active' AND expires_at > 0 AND expires_at <= ?",
             (current, current),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def prune_orphan_thoughts(self, *, now: float | None = None) -> int:
@@ -2701,7 +2787,7 @@ class GapStore:
             "SELECT id FROM gap_items WHERE status IN ('active', 'resolved'))",
             (current,),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def trim_thoughts(self, session_id: str, *, keep: int = 40) -> int:
@@ -2720,7 +2806,7 @@ class GapStore:
             "AND status != 'active' ORDER BY updated_at ASC LIMIT ?)",
             (sid, excess),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def thought_stats(self, session_id: str, *, now: float | None = None) -> dict[str, int]:
@@ -2801,7 +2887,7 @@ class GapStore:
             "VALUES (?, ?, ?, ?, 'kept', ?)",
             (sid, str(kind or "line"), text, str(source_text or ""), current),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.lastrowid or 0)
 
     def list_keepsakes(
@@ -2854,7 +2940,7 @@ class GapStore:
             "WHERE id = ?",
             (current, kid),
         )
-        self.conn.commit()
+        self._commit()
         return kid
 
     def release_keepsake(self, keepsake_id: int, *, now: float | None = None) -> int:
@@ -2870,7 +2956,7 @@ class GapStore:
             "WHERE id = ? AND status = 'kept'",
             (current, kid),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def delete_keepsake(self, keepsake_id: int) -> int:
@@ -2880,7 +2966,7 @@ class GapStore:
         if kid <= 0:
             return 0
         cursor = self.conn.execute("DELETE FROM gap_keepsakes WHERE id = ?", (kid,))
-        self.conn.commit()
+        self._commit()
         return int(cursor.rowcount)
 
     def keepsake_stats(self, session_id: str) -> dict[str, int]:
@@ -2939,7 +3025,7 @@ class GapStore:
                 current,
             ),
         )
-        self.conn.commit()
+        self._commit()
         return int(cursor.lastrowid or 0)
 
     def last_spark_ts(self, session_id: str) -> float:
@@ -3103,3 +3189,51 @@ class GapStore:
         }
 
 
+
+
+def _serialize_gap_store_methods(cls):
+    """Serialize every public operation on the shared SQLite connection.
+
+    The lock is re-entrant because public store methods intentionally compose
+    other public methods. If an operation escapes with an exception, roll back
+    any still-open transaction before another operation can observe it.
+    """
+
+    for method_name, method in tuple(vars(cls).items()):
+        if method_name.startswith("_") or isinstance(method, (staticmethod, classmethod, property)):
+            continue
+        if not callable(method):
+            continue
+
+        @wraps(method)
+        def synchronized(self, *args, __method=method, **kwargs):
+            with self._lock:
+                self._tx_depth += 1
+                is_outermost = self._tx_depth == 1
+                try:
+                    result = __method(self, *args, **kwargs)
+                    if is_outermost:
+                        connection = self._conn
+                        if connection is not None and connection.in_transaction:
+                            connection.commit()
+                    return result
+                except BaseException:
+                    if is_outermost:
+                        connection = self._conn
+                        if connection is not None and connection.in_transaction:
+                            try:
+                                connection.rollback()
+                            except sqlite3.Error:
+                                pass
+                    raise
+                finally:
+                    self._tx_depth -= 1
+
+        setattr(cls, method_name, synchronized)
+    return cls
+
+
+# Apply after class creation so internal helpers remain ordinary methods while
+# all public DB operations share one lock from their first SQL statement to
+# their final fetch/commit.
+_serialize_gap_store_methods(GapStore)
