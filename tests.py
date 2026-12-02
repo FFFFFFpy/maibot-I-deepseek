@@ -3033,6 +3033,118 @@ async def test_plugin(tmp: str) -> None:
     check(plugin._store is None, "on_unload 释放存储")
 
 
+async def test_public_affection_command(tmp: str) -> None:
+    print("[6.2] 群友好感度自助查询")
+    store = store_mod.GapStore(os.path.join(tmp, "public_affection.db"))
+    store.open()
+    _OPEN_STORES.append(store)
+
+    plugin = plugin_mod.create_plugin()
+    plugin._config = CompanionGapConfig()
+    plugin._store = store
+
+    group_session = "qq:group:public-affection"
+    store.upsert_state(
+        group_session,
+        platform="qq",
+        chat_type="group",
+        group_id="g1",
+        user_id="u1",
+        user_nickname="小明",
+    )
+
+    own_axes = person_mod.axes_from_affection(68)
+    own_score = person_mod.affection_from_axes(own_axes)
+    store.upsert_person({
+        "person_key": "qq:u1",
+        "platform": "qq",
+        "user_id": "u1",
+        "display_name": "小明",
+        "relation_role": "friend",
+        "axes": own_axes,
+        "affection": own_score,
+        "axes_source": "auto",
+        "tags": [],
+    })
+    other_axes = person_mod.axes_from_affection(99)
+    other_score = person_mod.affection_from_axes(other_axes)
+    store.upsert_person({
+        "person_key": "qq:u2",
+        "platform": "qq",
+        "user_id": "u2",
+        "display_name": "另一个群友",
+        "relation_role": "close",
+        "axes": other_axes,
+        "affection": other_score,
+        "axes_source": "auto",
+        "tags": [],
+    })
+
+    # 群聊必须从本条命令携带的 message_info 识别发送者，不能读取 state.user_id
+    # 来猜测当前用户（它只记录最近一位发言者）。
+    ok, reply, intercept = await plugin.my_affection(
+        stream_id=group_session,
+        message={
+            "platform": "qq",
+            "message_info": {
+                "user_info": {"user_id": "u1", "user_nickname": "小明"},
+                "group_info": {"group_id": "g1", "group_name": "测试群"},
+            },
+        },
+    )
+    check(ok and intercept, "公开好感命令成功且拦截")
+    check(f"{own_score:+.0f}/100" in reply, "只显示当前发送者自己的好感度")
+    check("小明" in reply and "关系印象：" in reply, "显示自己的昵称和关系等级")
+    check("另一个群友" not in reply and f"{other_score:+.0f}/100" not in reply,
+          "公开查询不泄露其他群友的好感度")
+
+    ok, unknown, _ = await plugin.my_affection(
+        stream_id=group_session,
+        message={
+            "platform": "qq",
+            "message_info": {"user_info": {"user_id": "u404", "user_nickname": "新群友"}},
+        },
+    )
+    check(ok and "还不太认识你" in unknown, "没有人物记录时提示尚未认识")
+
+    ok, unidentified, _ = await plugin.my_affection(
+        stream_id=group_session,
+        message={"platform": "qq", "message_info": {"user_info": {}}},
+    )
+    check(ok and "没能识别" in unidentified, "群聊缺少本条消息发送者时安全拒绝")
+    check(f"{own_score:+.0f}/100" not in unidentified,
+          "群聊不会用最近发言者的 state.user_id 代替命令发送者")
+
+    # 私聊会话的 state.user_id 固定是对方，允许在旧版命令载荷缺少 message 时回退。
+    private_session = "qq:private:u-private"
+    store.upsert_state(
+        private_session,
+        platform="qq",
+        chat_type="private",
+        user_id="u-private",
+        user_nickname="私聊用户",
+    )
+    private_axes = person_mod.axes_from_affection(52)
+    private_score = person_mod.affection_from_axes(private_axes)
+    store.upsert_person({
+        "person_key": "qq:u-private",
+        "platform": "qq",
+        "user_id": "u-private",
+        "display_name": "私聊用户",
+        "relation_role": "friend",
+        "axes": private_axes,
+        "affection": private_score,
+        "axes_source": "auto",
+        "tags": [],
+    })
+    ok, private_reply, _ = await plugin.my_affection(stream_id=private_session)
+    check(ok and f"{private_score:+.0f}/100" in private_reply,
+          "私聊可安全使用会话对方 ID 作为发送者回退")
+
+    plugin._store = None
+    store.close()
+
+
 async def test_tracker_batch_integrity(tmp: str) -> None:
     print("[4.5] 抽取批次完整性")
     db = os.path.join(tmp, "tracker_batch.db")
@@ -7134,6 +7246,7 @@ async def main() -> None:    # 用 mkdtemp 而非 TemporaryDirectory：后者的
         await test_self_not_person()
         await test_deference()
         await test_plugin(plugin_tmp)
+        await test_public_affection_command(plugin_tmp)
         await test_tracker_batch_integrity(plugin_tmp)
         await test_plugin_lifecycle(plugin_tmp)
         await test_webui(tmp)
