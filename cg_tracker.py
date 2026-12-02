@@ -105,6 +105,10 @@ class DirtySession:
     user_nickname: str = ""
     pending: int = 0
     first_pending_ts: float = 0.0
+    # Snapshot currently being extracted. New arrivals are tracked separately so
+    # a successful extraction cannot acknowledge messages that arrived mid-flight.
+    extracting_pending: int = 0
+    post_extract_first_pending_ts: float = 0.0
     last_seen_ts: float = 0.0
     last_attempt_ts: float = 0.0
     #: 最近一条「@ 她」的消息到达时间。自主发言闸门用它判断「这一轮必须回」。
@@ -173,11 +177,8 @@ class SessionTracker:
         self._stop = asyncio.Event()
         self._extract_locks: dict[str, asyncio.Lock] = {}
         self._last_mood_persist_ts = 0.0
-        #: 每个目标人物身上**已经施加过**的第三方偏差（``trust``/``closeness``）。
-        #: 重算时要先减掉它再加新的，否则同一条旧关系边会在每次抽取时被重复
-        #: 计入，越聊越偏。只在内存里，重启后从当前六维重新开始算——最多多算
-        #: 一次，不会累积错误。
-        self._social_applied: dict[str, dict[str, float]] = {}
+        # Third-party social baselines are persisted in gap_person.
+        # A process-local applied-delta cache is intentionally unnecessary.
 
     # ── 热路径：只改内存 ──
 
@@ -214,6 +215,8 @@ class SessionTracker:
             self._dirty[session_id] = entry
             entry.first_pending_ts = now
 
+        if entry.extracting_pending and entry.pending == entry.extracting_pending:
+            entry.post_extract_first_pending_ts = now
         entry.pending += 1
         entry.last_seen_ts = now
         entry.platform = str(message.get("platform") or entry.platform or "")
@@ -568,8 +571,20 @@ class SessionTracker:
             except Exception as exc:  # noqa: BLE001
                 entry.last_attempt_ts = time.time() + FAILURE_BACKOFF_SECONDS
                 self._warn(f"抽取会话 {entry.session_id} 失败: {exc!r}")
+            finally:
+                entry.extracting_pending = 0
+                if entry.pending > 0 and entry.first_pending_ts <= 0:
+                    entry.first_pending_ts = (
+                        entry.post_extract_first_pending_ts or entry.last_seen_ts or time.time()
+                    )
+                entry.post_extract_first_pending_ts = 0.0
 
     async def _do_extract(self, entry: DirtySession) -> None:
+        # Freeze the batch boundary before the first await. mark_dirty() may keep
+        # receiving messages while history lookup / LLM extraction is in flight.
+        pending_snapshot = max(0, int(entry.pending))
+        entry.extracting_pending = pending_snapshot
+        entry.post_extract_first_pending_ts = 0.0
         config = self._config()
         capture = getattr(config, "capture", None)
         extract_cfg = getattr(config, "extract", None)
@@ -591,8 +606,9 @@ class SessionTracker:
             messages = merge_messages(messages, backfilled)
 
         if not messages:
-            entry.pending = 0
-            entry.first_pending_ts = 0.0
+            # An empty history result is not proof that the pending batch was
+            # processed. Keep it queued and let the normal failure backoff retry.
+            entry.last_attempt_ts = time.time() + FAILURE_BACKOFF_SECONDS
             return
 
         max_msgs = max(1, int(getattr(capture, "max_messages_per_extract", 30) or 30))
@@ -636,8 +652,15 @@ class SessionTracker:
         # 她自己说过的话里抽的。
         transcript = frame_self_lines(transcript, self._self_account_ids(entry))
         if not transcript.strip():
-            entry.pending = 0
-            entry.first_pending_ts = 0.0
+            # No extractable text: acknowledge only the frozen batch. Messages
+            # received after the snapshot remain pending for the next pass.
+            entry.pending = max(0, entry.pending - pending_snapshot)
+            if entry.pending == 0:
+                entry.first_pending_ts = 0.0
+            else:
+                entry.first_pending_ts = (
+                    entry.post_extract_first_pending_ts or entry.last_seen_ts or time.time()
+                )
             return
 
         categories = tuple(getattr(extract_cfg, "categories", ()) or ())
@@ -757,6 +780,9 @@ class SessionTracker:
 
         if not result.ok:
             self._warn(f"会话 {entry.session_id} 抽取未成功: {result.error}")
+            # Failed batches are not acknowledged. Retain their count and back off
+            # so a transient provider/parse failure cannot silently erase work.
+            entry.last_attempt_ts = time.time() + FAILURE_BACKOFF_SECONDS
         else:
             people_note = f", 人物 {people_written} 条" if people_written else ""
             thought_note = f", 念头 {thoughts_written} 条" if thoughts_written else ""
@@ -769,12 +795,20 @@ class SessionTracker:
         if self._log_extract_raw and result.raw_response:
             self._debug(f"会话 {entry.session_id} 模型原始返回:\n{result.raw_response[:2000]}")
 
-        entry.pending = 0
-        entry.first_pending_ts = 0.0
-        entry.last_attempt_ts = time.time()
+        if result.ok:
+            # Acknowledge only the batch that was present when this extraction
+            # started. Any arrivals during awaits remain queued.
+            entry.pending = max(0, entry.pending - pending_snapshot)
+            if entry.pending == 0:
+                entry.first_pending_ts = 0.0
+            else:
+                entry.first_pending_ts = (
+                    entry.post_extract_first_pending_ts or entry.last_seen_ts or time.time()
+                )
+            entry.last_attempt_ts = time.time()
+
         try:
-            self._store.upsert_state(
-                entry.session_id,
+            state_kwargs = dict(
                 platform=entry.platform,
                 chat_type=entry.chat_type,
                 group_id=entry.group_id,
@@ -782,9 +816,11 @@ class SessionTracker:
                 user_id=entry.user_id,
                 user_nickname=entry.user_nickname,
                 last_seen_ts=entry.last_seen_ts,
-                last_extract_ts=entry.last_attempt_ts,
-                pending_count=0,
+                pending_count=entry.pending,
             )
+            if result.ok:
+                state_kwargs["last_extract_ts"] = entry.last_attempt_ts
+            self._store.upsert_state(entry.session_id, **state_kwargs)
         except Exception as exc:  # noqa: BLE001
             self._warn(f"upsert_state 失败: {exc!r}")
 
@@ -891,6 +927,7 @@ class SessionTracker:
             return 0
 
         written = 0
+        updated_person_keys: list[str] = []
         for observation in observations:
             try:
                 confidence = float(observation.get("role_confidence") or 0.0)
@@ -902,6 +939,16 @@ class SessionTracker:
                 if not key:
                     continue
                 existing = self._store.get_person(key)
+                if existing is not None:
+                    # Merge observations against the person's own axes, not the
+                    # displayed axes after third-party social influence.
+                    existing = dict(existing)
+                    own_axes = axes_of(existing)
+                    if existing.get("social_base_trust") is not None:
+                        own_axes["trust"] = float(existing["social_base_trust"])
+                    if existing.get("social_base_closeness") is not None:
+                        own_axes["closeness"] = float(existing["social_base_closeness"])
+                    existing["axes"] = own_axes
                 if existing is not None and not manual_override and is_manual(existing):
                     # 手动配置优先：角色不动，只更新见过的时间和互动统计。
                     # 六维**例外** —— 手动配置的是「身份」这种事实，六维是
@@ -923,9 +970,14 @@ class SessionTracker:
                         merged["user_id"] = str(observation.get("user_id") or "")
                         merged["last_seen_ts"] = now
                         merged["first_seen_ts"] = float(existing.get("first_seen_ts") or now)
+                        if str(merged.get("axes_source") or "auto") != "manual":
+                            merged_axes = axes_of(merged)
+                            merged["social_base_trust"] = merged_axes["trust"]
+                            merged["social_base_closeness"] = merged_axes["closeness"]
                         self._store.upsert_person(merged, now=now)
                     else:
                         self._store.upsert_person(existing, now=now)
+                    updated_person_keys.append(key)
                     written += 1
                     continue
 
@@ -944,7 +996,12 @@ class SessionTracker:
                             observation.get("emotional_impact"),
                             decay=impact_decay,
                         )
+                if str(merged.get("axes_source") or "auto") != "manual":
+                    merged_axes = axes_of(merged)
+                    merged["social_base_trust"] = merged_axes["trust"]
+                    merged["social_base_closeness"] = merged_axes["closeness"]
                 self._store.upsert_person(merged, now=now)
+                updated_person_keys.append(key)
                 written += 1
             except Exception as exc:  # noqa: BLE001 - 单条人物失败不该拖垮抽取
                 self._warn(f"记录人物失败 ({observation.get('user_id')}): {exc!r}")
@@ -953,6 +1010,16 @@ class SessionTracker:
         # 第三方影响放在最后：它要读刚写进去的人物六维（说话人的信任度），
         # 也要写目标人物的六维，先写后算才能拿到最新值。
         self._apply_person_links(entry, observations)
+        if updated_person_keys:
+            people_cfg = getattr(self._config(), "people", None)
+            if bool(getattr(people_cfg, "social_influence", True)):
+                weight = float(getattr(people_cfg, "social_weight", 0.25) or 0.0)
+                cap = float(getattr(people_cfg, "social_cap", 0.20) or 0.0)
+                if weight > 0.0 and cap > 0.0:
+                    self._recompute_social(
+                        platform, [], weight=weight, cap=cap, now=now,
+                        target_keys=updated_person_keys,
+                    )
         return written
 
     def _apply_person_links(
@@ -1017,10 +1084,11 @@ class SessionTracker:
         weight: float,
         cap: float,
         now: float,
+        target_keys: list[str] | None = None,
     ) -> None:
         """按关系边重算目标人物的六维（幂等：同一批边算几次结果一样）。"""
 
-        targets: list[str] = []
+        targets: list[str] = list(dict.fromkeys(target_keys or []))
         for observation in observations:
             for link in observation.get("links") or []:
                 target_key = person_key(platform, link.get("target_user_id") or "")
@@ -1049,21 +1117,22 @@ class SessionTracker:
                             "attitude": float(edge.get("attitude") or 0.0),
                         }
                     )
-                axes = axes_of(person)
-                # 先撤掉上一次的第三方影响再加新的：不然每轮都在旧偏差上叠，
-                # 一条旧关系边会被反复计入，越聊越偏。
-                base = dict(axes)
-                previous = self._social_applied.get(target_key)
-                if previous:
-                    for key in ("trust", "closeness"):
-                        base[key] = max(0.0, min(1.0, base[key] - previous.get(key, 0.0)))
+                base = axes_of(person)
+                # Baselines live in SQLite, so recomputation remains idempotent
+                # across process restarts. NULL marks a legacy row and is adopted
+                # once from its currently stored axes.
+                if person.get("social_base_trust") is not None:
+                    base["trust"] = float(person["social_base_trust"])
+                if person.get("social_base_closeness") is not None:
+                    base["closeness"] = float(person["social_base_closeness"])
                 biased = apply_social_bias(base, enriched, weight=weight, cap=cap)
-                self._social_applied[target_key] = {
-                    key: biased[key] - base[key] for key in ("trust", "closeness")
-                }
-                person["axes"] = biased
-                person["affection"] = affection_from_axes(biased)
-                self._store.upsert_person(person, now=now)
+                self._store.set_person_social_axes(
+                    target_key,
+                    base_trust=base["trust"],
+                    base_closeness=base["closeness"],
+                    axes=biased,
+                    affection=affection_from_axes(biased),
+                )
             except Exception as exc:  # noqa: BLE001 - 传播失败不该拖垮抽取
                 self._warn(f"第三方影响传播失败 ({target_key}): {exc!r}")
 

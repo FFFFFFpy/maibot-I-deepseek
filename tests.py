@@ -22,6 +22,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import types
 from types import SimpleNamespace
@@ -273,6 +274,145 @@ def test_store(tmp: str) -> None:
     store = store_mod.GapStore(db)
     store.open()
     _OPEN_STORES.append(store)
+
+    # ── 第三方关系偏置必须跨重启幂等 ──
+    social_db = os.path.join(tmp, "social_restart.db")
+    social = store_mod.GapStore(social_db)
+    social.open()
+    social_person = {
+        "person_key": "qq:target", "platform": "qq", "user_id": "target",
+        "display_name": "目标", "relation_role": "friend",
+        "role_confidence": 0.9, "role_source": "auto", "affection": 0.0,
+        "emotional_impact": 0.0, "tags": [],
+        "axes": {
+            "trust": 0.50, "closeness": 0.40, "respect": 0.50,
+            "tension": 0.10, "familiarity": 0.30, "perceived_warmth": 0.50,
+        },
+        "axes_source": "auto",
+    }
+    social.upsert_person(social_person, now=1000.0)
+    baseline = dict(social_person["axes"])
+    edges = [{"source_trust": 0.9, "attitude": 0.8}]
+    biased_once = person_mod.apply_social_bias(baseline, edges, weight=0.25, cap=0.20)
+    social.set_person_social_axes(
+        "qq:target", base_trust=baseline["trust"],
+        base_closeness=baseline["closeness"], axes=biased_once,
+        affection=person_mod.affection_from_axes(biased_once),
+    )
+    social.close()
+    social = store_mod.GapStore(social_db)
+    social.open()
+    restored = social.get_person("qq:target") or {}
+    restored_base = dict(restored["axes"])
+    restored_base["trust"] = float(restored["social_base_trust"])
+    restored_base["closeness"] = float(restored["social_base_closeness"])
+    biased_after_restart = person_mod.apply_social_bias(restored_base, edges, weight=0.25, cap=0.20)
+    check(
+        all(abs(biased_once[key] - biased_after_restart[key]) < 1e-9 for key in biased_once),
+        "第三方关系偏置重启后仍可幂等重算",
+    )
+    social.set_person_social_axes(
+        "qq:target", base_trust=restored_base["trust"],
+        base_closeness=restored_base["closeness"], axes=biased_after_restart,
+        affection=person_mod.affection_from_axes(biased_after_restart),
+    )
+    repeated = social.get_person("qq:target") or {}
+    check(
+        abs(float(repeated["axes"]["trust"]) - float(biased_once["trust"])) < 1e-9,
+        "重复重算不累加第三方 trust 偏置",
+    )
+    # Metadata-only edits must not bake the displayed social delta into the base.
+    repeated["display_name"] = "目标改名"
+    social.upsert_person(repeated, now=2000.0)
+    after_metadata_edit = social.get_person("qq:target") or {}
+    check(
+        abs(float(after_metadata_edit["social_base_trust"]) - baseline["trust"]) < 1e-9,
+        "编辑人物资料不会把第三方 trust 偏置固化进基础值",
+    )
+    # Explicit manual axis edits become the new baseline by design.
+    manual_axes = dict(after_metadata_edit["axes"])
+    manual_axes["trust"] = 0.77
+    after_metadata_edit["axes"] = manual_axes
+    after_metadata_edit["axes_source"] = "manual"
+    social.upsert_person(after_metadata_edit, now=3000.0)
+    after_manual_edit = social.get_person("qq:target") or {}
+    check(
+        abs(float(after_manual_edit["social_base_trust"]) - 0.77) < 1e-9,
+        "手动关系调整同步更新基础 trust",
+    )
+    social.close()
+
+    # ── 同一 GapStore 连接的多线程调用必须串行 ──
+    concurrent = store_mod.GapStore(os.path.join(tmp, "concurrent.db"))
+    concurrent.open()
+    errors: list[BaseException] = []
+    def write_meta(worker: int) -> None:
+        try:
+            for index in range(40):
+                key = f"worker_{worker}_{index}"
+                concurrent.set_meta(key, str(index))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+    workers = [threading.Thread(target=write_meta, args=(worker,)) for worker in range(4)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    check(not errors, f"SQLite 共享连接并发写入无异常（{errors!r}）")
+    count = sum(len(concurrent.meta_prefix(f"worker_{worker}_")) for worker in range(4))
+    check(count == 160, f"SQLite 并发写入完整（160/160，实际 {count}）")
+    concurrent.close()
+
+    check(
+        int(store.conn.execute("PRAGMA busy_timeout").fetchone()[0]) == 5000,
+        "SQLite busy_timeout 显式设置为 5000ms",
+    )
+    store.upsert_person({
+        "person_key": "qq:rollback-target", "platform": "qq",
+        "user_id": "rollback-target", "display_name": "回滚目标",
+        "axes": {}, "tags": [],
+    })
+    store.upsert_person_link("qq:rollback-source", "qq:rollback-target", 0.7)
+    store.conn.execute(
+        "CREATE TRIGGER fail_person_delete BEFORE DELETE ON gap_person "
+        "WHEN OLD.person_key = 'qq:rollback-target' "
+        "BEGIN SELECT RAISE(ABORT, 'forced delete failure'); END"
+    )
+    store.conn.commit()
+    delete_failed = False
+    try:
+        store.delete_person("qq:rollback-target")
+    except Exception:
+        delete_failed = True
+    check(delete_failed, "故障注入：人物删除第二步按预期失败")
+    check(len(store.list_person_links("qq:rollback-target")) == 1,
+          "多语句写入失败后关系边删除已回滚")
+    check(store.get_person("qq:rollback-target") is not None,
+          "多语句写入失败后人物记录仍存在")
+    store.conn.execute("DROP TRIGGER fail_person_delete")
+    store.conn.commit()
+
+    # Nested public reads must not commit an outer public write transaction.
+    class NestedTxnStore(store_mod.GapStore):
+        def outer_write_then_fail(self) -> None:
+            self.conn.execute(
+                "INSERT INTO gap_meta (key, value) VALUES ('nested_outer_write', 'pending')"
+            )
+            self.get_meta("nested_read_only")
+            raise RuntimeError("forced outer transaction failure")
+
+    store_mod._serialize_gap_store_methods(NestedTxnStore)
+    nested = NestedTxnStore(os.path.join(tmp, "nested_transaction.db"))
+    nested.open()
+    nested_failed = False
+    try:
+        nested.outer_write_then_fail()
+    except RuntimeError as exc:
+        nested_failed = "forced outer transaction failure" in str(exc)
+    check(nested_failed, "嵌套公开方法：外层事务故障按预期抛出")
+    check(nested.get_meta("nested_outer_write") is None,
+          "嵌套只读方法不会提前提交外层事务")
+    nested.close()
 
     now = time.time()
     item_id, created = store.upsert_item("s1", "open_loop", "说好周末一起看那部电影", salience=0.6, now=now)
@@ -2871,8 +3011,269 @@ async def test_plugin(tmp: str) -> None:
     check(ok and "已清空" in reply, "clear 清空")
     check(len(plugin._store.list_active(session)) == 0, "清空后无条目")  # type: ignore[union-attr]
 
+    class MoodSpy:
+        def __init__(self) -> None:
+            self.replies: list[str] = []
+        def on_reply(self, text: str) -> None:
+            self.replies.append(text)
+
+    spy = MoodSpy()
+    plugin._mood = spy
+    original_retry = plugin._dissent_retry_request
+    plugin._dissent_retry_request = lambda kwargs: {"retry": True, "retry_reason": "test"}
+    retry_result = await plugin.observe_reply(response="被打回的草稿", session_id=session)
+    check("modified_kwargs" in retry_result, "重生成请求返回完整 kwargs")
+    check(spy.replies == [], "被打回的回复不更新情绪")
+    plugin._dissent_retry_request = lambda kwargs: None
+    await plugin.observe_reply(response="最终回复", session_id=session)
+    check(spy.replies == ["最终回复"], "最终接受的回复才更新情绪")
+    plugin._dissent_retry_request = original_retry
+
     await plugin.on_unload()
     check(plugin._store is None, "on_unload 释放存储")
+
+
+async def test_tracker_batch_integrity(tmp: str) -> None:
+    print("[4.5] 抽取批次完整性")
+    db = os.path.join(tmp, "tracker_batch.db")
+    store = store_mod.GapStore(db)
+    store.open()
+    _OPEN_STORES.append(store)
+    ctx = FakeCtx(os.path.join(tmp, "tracker_batch_ctx"))
+    config = CompanionGapConfig()
+    tracker = tracker_mod.SessionTracker(
+        ctx=ctx, store=store, config_getter=lambda: config,
+        probe=avoidance_mod.AvoidanceProbe(ctx), logger=ctx.logger,
+    )
+    session = "qq:group:batch"
+    entry = tracker_mod.DirtySession(
+        session_id=session, platform="qq", chat_type="group", group_id="g1",
+        pending=2, first_pending_ts=time.time() - 120,
+    )
+    tracker._dirty[session] = entry
+
+    async def fake_fetch_recent(session_id: str, hours: float, limit: int):
+        return [_msg("抽取快照里的原始消息", session=session_id)]
+
+    async def fake_backfill(entry_arg: Any, *, host_messages: list[dict[str, Any]]):
+        return []
+
+    tracker._fetch_recent = fake_fetch_recent
+    tracker._backfill = fake_backfill
+    original_run = tracker_mod.run_extraction
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocking_success(llm: Any, **kwargs: Any):
+        started.set()
+        await release.wait()
+        return extract_mod.ExtractResult(ok=True)
+
+    tracker_mod.run_extraction = blocking_success
+    try:
+        task = asyncio.create_task(tracker._extract_session(entry))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        tracker.mark_dirty(_msg("LLM 执行期间到达的新消息", session=session))
+        check(entry.pending == 3, "抽取期间新消息计数立即累加")
+        check(entry.post_extract_first_pending_ts > 0, "记录抽取期间首条新消息时间")
+        release.set()
+        await asyncio.wait_for(task, timeout=3.0)
+        check(entry.pending == 1, "成功后只确认抽取前快照，新消息仍待处理")
+        check(entry.first_pending_ts > 0, "剩余新消息保留下一轮起始时间")
+
+        entry.pending = 4
+        entry.first_pending_ts = time.time() - 60
+        entry.last_attempt_ts = 0.0
+        async def failed_extraction(llm: Any, **kwargs: Any):
+            return extract_mod.ExtractResult(ok=False, error="forced llm failure")
+        tracker_mod.run_extraction = failed_extraction
+        await tracker._extract_session(entry)
+        check(entry.pending == 4, "LLM 失败后整个待抽取批次保留")
+        check(entry.last_attempt_ts > time.time(), "LLM 失败后设置退避时间")
+        state = store.get_state(session) or {}
+        check(int(state.get("pending_count") or 0) == 4,
+              "失败批次的 pending_count 持久化保留")
+
+        base_axes = dict(person_mod.AXIS_DEFAULTS)
+        base_axes["trust"] = 0.50
+        base_axes["closeness"] = 0.40
+        displayed_axes = dict(base_axes)
+        displayed_axes["trust"] = 0.72
+        displayed_axes["closeness"] = 0.61
+        store.upsert_person({
+            "person_key": "qq:person-target", "platform": "qq",
+            "user_id": "person-target", "display_name": "基线测试对象",
+            "relation_role": "friend", "role_confidence": 0.9,
+            "role_source": "auto", "axes": displayed_axes,
+            "social_base_trust": base_axes["trust"],
+            "social_base_closeness": base_axes["closeness"],
+            "axes_source": "auto", "tags": [],
+        })
+        delta = {"trust": 0.10, "closeness": -0.05}
+        expected_axes = person_mod.apply_axes(base_axes, delta, touched=True)
+        tracker._apply_people(entry, [{
+            "user_id": "person-target", "display_name": "基线测试对象",
+            "relation_role": "friend", "role_confidence": 0.95,
+            "axes": delta, "emotional_impact": 0.0, "links": [],
+        }])
+        after_observation = store.get_person("qq:person-target") or {}
+        check(abs(float(after_observation["social_base_trust"]) - expected_axes["trust"]) < 1e-9,
+              "_apply_people 从基础 trust 合并增量，不吸收派生偏置")
+        check(abs(float(after_observation["social_base_closeness"]) - expected_axes["closeness"]) < 1e-9,
+              "_apply_people 从基础 closeness 合并增量，不吸收派生偏置")
+
+        # A person with existing incoming links must retain the derived social
+        # effect after a direct conversation that introduces no new links.
+        source_axes = dict(person_mod.AXIS_DEFAULTS)
+        source_axes["trust"] = 0.95
+        store.upsert_person({
+            "person_key": "qq:person-source", "platform": "qq",
+            "user_id": "person-source", "display_name": "影响来源",
+            "axes": source_axes, "axes_source": "auto", "tags": [],
+        })
+        target_base = dict(person_mod.AXIS_DEFAULTS)
+        target_base["trust"] = 0.50
+        target_base["closeness"] = 0.40
+        target_display = dict(target_base)
+        target_display["trust"] = 0.72
+        target_display["closeness"] = 0.61
+        store.upsert_person({
+            "person_key": "qq:biased-target", "platform": "qq",
+            "user_id": "biased-target", "display_name": "已有偏置的对象",
+            "relation_role": "friend", "role_confidence": 0.9,
+            "role_source": "auto", "axes": target_display,
+            "social_base_trust": target_base["trust"],
+            "social_base_closeness": target_base["closeness"],
+            "axes_source": "auto", "tags": [],
+        })
+        store.upsert_person_link(
+            "qq:person-source", "qq:biased-target", 0.9, evidence="正面评价"
+        )
+        tracker._apply_people(entry, [{
+            "user_id": "biased-target", "display_name": "已有偏置的对象",
+            "relation_role": "friend", "role_confidence": 0.95,
+            "axes": {}, "emotional_impact": 0.0, "links": [],
+        }])
+        preserved = store.get_person("qq:biased-target") or {}
+        expected_base = dict(preserved["axes"])
+        expected_base["trust"] = float(preserved["social_base_trust"])
+        expected_base["closeness"] = float(preserved["social_base_closeness"])
+        expected_display = person_mod.apply_social_bias(
+            expected_base,
+            [{"source_trust": 0.95, "attitude": 0.9}],
+            weight=float(config.people.social_weight),
+            cap=float(config.people.social_cap),
+        )
+        check(
+            abs(float(preserved["axes"]["trust"]) - expected_display["trust"]) < 1e-9,
+            "_apply_people 更新人物后重新计算并保留第三方 trust 偏置",
+        )
+        check(
+            abs(float(preserved["axes"]["closeness"]) - expected_display["closeness"]) < 1e-9,
+            "_apply_people 更新人物后重新计算并保留第三方 closeness 偏置",
+        )
+    finally:
+        tracker_mod.run_extraction = original_run
+        release.set()
+        await tracker.stop()
+        store.close()
+
+
+async def test_plugin_lifecycle(tmp: str) -> None:
+    print("[6.1] 插件生命周期")
+    ctx = FakeCtx(os.path.join(tmp, "lifecycle"))
+    plugin = plugin_mod.create_plugin()
+    plugin._ctx = ctx
+    plugin._config = CompanionGapConfig()
+    plugin.config.plugin.enabled = False
+    await plugin.on_load()
+    check(plugin._store is None, "enabled=false 启动不打开数据库")
+    check(plugin._tracker is None, "enabled=false 启动不创建 tracker")
+    check(plugin._online_task is None and plugin._spark_task is None,
+          "enabled=false 启动不创建后台任务")
+
+    class MoodSpy:
+        def __init__(self) -> None:
+            self.replies: list[str] = []
+        def on_reply(self, text: str) -> None:
+            self.replies.append(text)
+
+    spy = MoodSpy()
+    plugin._mood = spy
+    await plugin.observe_reply(response="插件已禁用", session_id="s-disabled")
+    check(spy.replies == [], "插件禁用后 observe_reply 不更新情绪")
+    plugin._mood = None
+
+    plugin.config.plugin.enabled = True
+    await plugin.on_config_update("plugin", {}, plugin_mod.CONFIG_VERSION)
+    check(plugin._store is not None and plugin._tracker is not None,
+          "热启用重新初始化存储与 tracker")
+    check(plugin._online_task is not None and plugin._spark_task is not None,
+          "热启用重新创建后台任务")
+    plugin.config.plugin.enabled = False
+    await plugin.on_config_update("plugin", {}, plugin_mod.CONFIG_VERSION)
+    check(plugin._store is None and plugin._tracker is None,
+          "热关闭释放存储与 tracker")
+    check(plugin._online_task is None and plugin._spark_task is None,
+          "热关闭停止后台任务")
+
+    failing = plugin_mod.create_plugin()
+    failing._ctx = FakeCtx(os.path.join(tmp, "load-failure"))
+    failing._config = CompanionGapConfig()
+    original_probe = plugin_mod.AvoidanceProbe.probe
+    async def fail_probe(self):
+        raise RuntimeError("forced probe failure")
+    plugin_mod.AvoidanceProbe.probe = fail_probe
+    failed = False
+    try:
+        await failing.on_load()
+    except RuntimeError as exc:
+        failed = "forced probe failure" in str(exc)
+    finally:
+        plugin_mod.AvoidanceProbe.probe = original_probe
+    check(failed, "初始化故障按原异常向上传播")
+    check(failing._store is None, "初始化中途失败关闭数据库连接")
+    check(failing._tracker is None and failing._online_task is None and failing._spark_task is None,
+          "初始化中途失败不遗留后台组件")
+    # Failed initialization leaves enabled=True but no store; all hooks must
+    # safely no-op instead of touching partially initialized components.
+    capture_result = await failing.capture_message(message={})
+    planner_result = await failing.inject_planner_state()
+    context_result = await failing.inject_context()
+    check(capture_result == {"action": "continue"},
+          "初始化失败后 capture hook 安全跳过")
+    check(planner_result["action"] == "continue",
+          "初始化失败后 planner hook 安全跳过")
+    check(context_result["action"] == "continue",
+          "初始化失败后 context hook 安全跳过")
+
+    # Two simultaneous hot-enable notifications must only initialize once.
+    racing = plugin_mod.create_plugin()
+    racing._ctx = FakeCtx(os.path.join(tmp, "lifecycle-race"))
+    racing._config = CompanionGapConfig()
+    racing.config.plugin.enabled = False
+    await racing.on_load()
+    racing.config.plugin.enabled = True
+    original_probe = plugin_mod.AvoidanceProbe.probe
+    probe_calls = 0
+    async def delayed_probe(self):
+        nonlocal probe_calls
+        probe_calls += 1
+        await asyncio.sleep(0.05)
+        return await original_probe(self)
+    plugin_mod.AvoidanceProbe.probe = delayed_probe
+    try:
+        await asyncio.gather(
+            racing.on_config_update("plugin", {}, plugin_mod.CONFIG_VERSION),
+            racing.on_config_update("debug", {}, plugin_mod.CONFIG_VERSION),
+        )
+    finally:
+        plugin_mod.AvoidanceProbe.probe = original_probe
+    check(probe_calls == 1, "并发热启用被生命周期锁串行化")
+    check(racing._store is not None and racing._tracker is not None,
+          "并发热启用只保留一套运行组件")
+    racing.config.plugin.enabled = False
+    await racing.on_config_update("plugin", {}, plugin_mod.CONFIG_VERSION)
 
 
 class _FakeAdminPlugin(webui_mod.MemoryAdminMixin):
@@ -6733,6 +7134,8 @@ async def main() -> None:    # 用 mkdtemp 而非 TemporaryDirectory：后者的
         await test_self_not_person()
         await test_deference()
         await test_plugin(plugin_tmp)
+        await test_tracker_batch_integrity(plugin_tmp)
+        await test_plugin_lifecycle(plugin_tmp)
         await test_webui(tmp)
         test_mood(tmp)
         test_config()
