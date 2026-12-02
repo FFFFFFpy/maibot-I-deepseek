@@ -230,6 +230,16 @@ class FakeLlm:
         return {"success": True, "response": self.response_text, "model": "fake-model"}
 
 
+class FakeSend:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+        self.result = True
+
+    async def text(self, message: str, stream_id: str) -> bool:
+        self.sent.append((message, stream_id))
+        return self.result
+
+
 class FakeCtx:
     def __init__(
         self,
@@ -241,6 +251,7 @@ class FakeCtx:
     ) -> None:
         self.paths = FakePaths(data_dir)
         self.logger = FakeLogger()
+        self.send = FakeSend()
         self.config = FakeConfigCapability(config_values or {})
         self.llm = llm or FakeLlm('{"items":[],"resolved":[]}')
         self._messages = messages or []
@@ -3042,6 +3053,8 @@ async def test_public_affection_command(tmp: str) -> None:
     plugin = plugin_mod.create_plugin()
     plugin._config = CompanionGapConfig()
     plugin._store = store
+    ctx = FakeCtx(os.path.join(tmp, "public_affection_ctx"))
+    plugin._ctx = ctx
 
     group_session = "qq:group:public-affection"
     store.upsert_state(
@@ -3094,6 +3107,8 @@ async def test_public_affection_command(tmp: str) -> None:
     )
     check(ok and intercept, "公开好感命令成功且拦截")
     check(f"{own_score:+.0f}/100" in reply, "只显示当前发送者自己的好感度")
+    check(ctx.send.sent[-1] == (reply, group_session),
+          "查询结果通过宿主 send.text 发送到当前群聊")
     check("小明" in reply and "关系印象：" in reply, "显示自己的昵称和关系等级")
     check("另一个群友" not in reply and f"{other_score:+.0f}/100" not in reply,
           "公开查询不泄露其他群友的好感度")
@@ -3106,12 +3121,16 @@ async def test_public_affection_command(tmp: str) -> None:
         },
     )
     check(ok and "还不太认识你" in unknown, "没有人物记录时提示尚未认识")
+    check(ctx.send.sent[-1] == (unknown, group_session),
+          "未认识用户的提示也会实际发送")
 
     ok, unidentified, _ = await plugin.my_affection(
         stream_id=group_session,
         message={"platform": "qq", "message_info": {"user_info": {}}},
     )
     check(ok and "没能识别" in unidentified, "群聊缺少本条消息发送者时安全拒绝")
+    check(ctx.send.sent[-1] == (unidentified, group_session),
+          "身份无法识别的提示也会实际发送")
     check(f"{own_score:+.0f}/100" not in unidentified,
           "群聊不会用最近发言者的 state.user_id 代替命令发送者")
 
@@ -3140,6 +3159,20 @@ async def test_public_affection_command(tmp: str) -> None:
     ok, private_reply, _ = await plugin.my_affection(stream_id=private_session)
     check(ok and f"{private_score:+.0f}/100" in private_reply,
           "私聊可安全使用会话对方 ID 作为发送者回退")
+    check(ctx.send.sent[-1] == (private_reply, private_session),
+          "私聊查询结果发送到对应私聊流")
+
+    # 发送失败必须显式反馈，不能把只生成文本伪装成成功。
+    ctx.send.result = False
+    failed_ok, failed_reply, failed_intercept = await plugin.my_affection(
+        stream_id=group_session,
+        message={
+            "platform": "qq",
+            "message_info": {"user_info": {"user_id": "u1", "user_nickname": "小明"}},
+        },
+    )
+    check(not failed_ok and failed_intercept and "发送失败" in failed_reply,
+          "发送接口失败时命令返回明确失败状态")
 
     plugin._store = None
     store.close()

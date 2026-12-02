@@ -2755,6 +2755,24 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
             self._warn(f"渲染情绪块失败: {exc!r}")
             return ""
 
+    async def _send_public_affection_reply(
+        self, response: str, stream_id: str
+    ) -> tuple[bool, str, bool]:
+        """公开命令必须显式发送；命令返回的 response 只用于宿主日志/流程控制。"""
+
+        if not stream_id:
+            self._warn("好感度查询已完成，但缺少 stream_id，无法发送回复")
+            return False, "查询完成，但无法确定回复会话。", True
+        try:
+            sent = await self.ctx.send.text(response, stream_id)
+        except Exception as exc:  # noqa: BLE001
+            self._warn(f"发送好感度查询结果失败: {exc!r}")
+            return False, "好感度已查询，但发送失败，请稍后重试。", True
+        if not sent:
+            self._warn(f"发送好感度查询结果失败: stream_id={stream_id}")
+            return False, "好感度已查询，但消息发送失败，请稍后重试。", True
+        return True, response, True
+
     # ── 组件：群友自助查询 ──
     @Command(
         "my_affection",
@@ -2764,23 +2782,27 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
     async def my_affection(self, **kwargs: Any) -> tuple[bool, str, bool]:
         """公开自助查询：只允许查询当前命令发送者自己的好感度。"""
 
+        stream_id = str(kwargs.get("stream_id") or "").strip()
         store = self._store
         if not self._plugin_enabled() or store is None:
-            return True, "好感度查询暂时不可用，稍后再试。", True
+            response = "好感度查询暂时不可用，稍后再试。"
+            return await self._send_public_affection_reply(response, stream_id)
 
-        stream_id = str(kwargs.get("stream_id") or "").strip()
         state = store.get_state(stream_id) or {} if stream_id else {}
         platform, user_id = self._command_sender_identity(kwargs, state)
         if not platform or not user_id:
-            return True, "没能识别这条命令的发送者，暂时无法查询你的好感度。", True
+            response = "没能识别这条命令的发送者，暂时无法查询你的好感度。"
+            return await self._send_public_affection_reply(response, stream_id)
 
         key = person_key(platform, user_id)
         if not key:
-            return True, "没能识别你的账号，暂时无法查询好感度。", True
+            response = "没能识别你的账号，暂时无法查询好感度。"
+            return await self._send_public_affection_reply(response, stream_id)
 
         person = store.get_person(key)
         if person is None:
-            return True, "我还不太认识你，暂时没有形成好感度记录。多聊几次再来看看吧。", True
+            response = "我还不太认识你，暂时没有形成好感度记录。多聊几次再来看看吧。"
+            return await self._send_public_affection_reply(response, stream_id)
 
         score = clamp_affection(person.get("affection"))
         people_cfg = getattr(self.config, "people", None)
@@ -2793,7 +2815,7 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
             f"关系印象：{intimacy_label}。\n"
             "这是根据聊天互动形成的动态印象，之后可能会变化。"
         )
-        return True, response, True
+        return await self._send_public_affection_reply(response, stream_id)
 
     # ── 组件：管理命令 ──
     @Command(
