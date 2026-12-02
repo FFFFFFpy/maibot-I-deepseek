@@ -3046,6 +3046,11 @@ async def test_plugin(tmp: str) -> None:
 
 async def test_public_affection_command(tmp: str) -> None:
     print("[6.2] 群友好感度自助查询")
+    manifest_path = os.path.join(_HERE, "_manifest.json")
+    with open(manifest_path, "r", encoding="utf-8") as manifest_file:
+        manifest = json.load(manifest_file)
+    check("send.text" in manifest.get("capabilities", []),
+          "Manifest 已声明公开好感度命令所需的 send.text 能力")
     store = store_mod.GapStore(os.path.join(tmp, "public_affection.db"))
     store.open()
     _OPEN_STORES.append(store)

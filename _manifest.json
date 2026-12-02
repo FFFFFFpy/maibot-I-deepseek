@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "github.TommyAAKK.maibot-I-deepseek",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "name": "我，deepseek",
   "description": "为 MaiBot 补充 A_Memorix 未覆盖的情境连续性记忆：未闭合话题、对方情绪、关系线索、自身连续性、共创线索，并在 replyer 阶段以额外回复要求的形式注入。",
   "author": {
@@ -33,7 +33,8 @@
     "frequency.set_adjust",
     "maisaka.proactive.trigger",
     "database.query",
-    "api.call"
+    "api.call",
+    "send.text"
   ],
   "i18n": {
     "default_locale": "zh-CN"
