@@ -140,6 +140,7 @@ from .cg_person import (
     clamp_affection,
     clamp_axis,
     describe_person,
+    intimacy_for,
     normalize_role,
     normalize_tags,
     person_key,
@@ -295,7 +296,8 @@ _HELP_TEXT = (
     "/mcompgap person follow <user_id> —— 让六维重新跟着聊天变化"
     "（取消手调锁定）\n"
     "/mcompgap person del <user_id> —— 忘掉这个人\n"
-    "/mcompgap help —— 显示本帮助"
+    "/mcompgap help —— 显示本帮助\n"
+    "群友也可以直接发送 /好感 查询自己的好感度（仅公开自己的数值）"
 )
 
 _BASE_CONFIG_GETTER = getattr(getattr(MaiBotPlugin, "config", None), "fget", None)
@@ -2686,6 +2688,44 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
             return str(state.get("user_id") or "").strip()
         return ""
 
+    @staticmethod
+    def _command_sender_identity(
+        kwargs: dict[str, Any], state: dict[str, Any]
+    ) -> tuple[str, str]:
+        """从命令事件中读取真实发送者；群聊绝不回退到上一位发言者。"""
+
+        def field(value: Any, name: str) -> Any:
+            if isinstance(value, dict):
+                return value.get(name)
+            return getattr(value, name, None)
+
+        message = kwargs.get("message")
+        message_info = field(message, "message_info")
+        user_info = field(message_info, "user_info")
+        user_id = str(field(user_info, "user_id") or "").strip()
+        platform = str(field(message, "platform") or "").strip()
+
+        # 部分宿主版本会把发送者字段直接放在命令 kwargs 中。
+        if not user_id:
+            for source in (kwargs, message):
+                for name in ("user_id", "sender_id", "speaker_id"):
+                    value = str(field(source, name) or "").strip()
+                    if value:
+                        user_id = value
+                        break
+                if user_id:
+                    break
+
+        if not platform:
+            platform = str(kwargs.get("platform") or state.get("platform") or "").strip()
+
+        # 私聊流的 user_id 固定指向对方；群聊的 state.user_id 只是最近发言者，
+        # 不能用它代替本次命令发送者，否则可能把别人的好感度泄露给当前用户。
+        if not user_id and str(state.get("chat_type") or "") == "private":
+            user_id = str(state.get("user_id") or "").strip()
+
+        return platform, user_id
+
     def _render_mood(self) -> str:
         """渲染情绪块。任何异常都当作「这轮不注入情绪」。"""
 
@@ -2714,6 +2754,46 @@ class CompanionGapPlugin(MemoryAdminMixin, MaiBotPlugin):
         except Exception as exc:  # noqa: BLE001 - 情绪渲染失败不该影响记忆注入
             self._warn(f"渲染情绪块失败: {exc!r}")
             return ""
+
+    # ── 组件：群友自助查询 ──
+    @Command(
+        "my_affection",
+        description="查看 MaiBot 对你自己的好感度",
+        pattern=r"^/(?:好感|好感度|我的好感)$",
+    )
+    async def my_affection(self, **kwargs: Any) -> tuple[bool, str, bool]:
+        """公开自助查询：只允许查询当前命令发送者自己的好感度。"""
+
+        store = self._store
+        if not self._plugin_enabled() or store is None:
+            return True, "好感度查询暂时不可用，稍后再试。", True
+
+        stream_id = str(kwargs.get("stream_id") or "").strip()
+        state = store.get_state(stream_id) or {} if stream_id else {}
+        platform, user_id = self._command_sender_identity(kwargs, state)
+        if not platform or not user_id:
+            return True, "没能识别这条命令的发送者，暂时无法查询你的好感度。", True
+
+        key = person_key(platform, user_id)
+        if not key:
+            return True, "没能识别你的账号，暂时无法查询好感度。", True
+
+        person = store.get_person(key)
+        if person is None:
+            return True, "我还不太认识你，暂时没有形成好感度记录。多聊几次再来看看吧。", True
+
+        score = clamp_affection(person.get("affection"))
+        people_cfg = getattr(self.config, "people", None)
+        levels = _as_dicts(getattr(people_cfg, "intimacy_levels", None))
+        _, intimacy_label = intimacy_for(score, levels)
+        display_name = str(person.get("display_name") or "").strip()
+        greeting = f"{display_name}，" if display_name else ""
+        response = (
+            f"{greeting}我目前对你的好感度是 {score:+.0f}/100。\n"
+            f"关系印象：{intimacy_label}。\n"
+            "这是根据聊天互动形成的动态印象，之后可能会变化。"
+        )
+        return True, response, True
 
     # ── 组件：管理命令 ──
     @Command(
